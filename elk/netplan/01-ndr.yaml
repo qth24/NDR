@@ -1,0 +1,21 @@
+network:
+  version: 2
+  ethernets:
+    ens37:
+      match:
+        macaddress: "00:0c:29:b0:46:93"
+      set-name: ens37
+      dhcp4: false
+      dhcp6: false
+      addresses: [192.168.230.131/24]
+      routes:
+        - to: default
+          via: 192.168.230.2
+          metric: 200
+    ens33:
+      match:
+        macaddress: "00:0c:29:b0:46:89"
+      set-name: ens33
+      dhcp4: true
+      dhcp4-overrides:
+        route-metric: 100

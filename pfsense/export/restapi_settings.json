@@ -1,0 +1,25 @@
+{
+  "enabled": true,
+  "read_only": false,
+  "keep_backup": true,
+  "login_protection": true,
+  "log_successful_auth": false,
+  "log_level": "LOG_WARNING",
+  "allow_pre_releases": false,
+  "allow_development_packages": false,
+  "hateoas": false,
+  "expose_sensitive_fields": false,
+  "override_sensitive_fields": [],
+  "allowed_interfaces": [
+    "opt1"
+  ],
+  "represent_interfaces_as": "id",
+  "auth_methods": [
+    "KeyAuth"
+  ],
+  "jwt_exp": 3600,
+  "ha_sync": false,
+  "ha_sync_validate_certs": false,
+  "ha_sync_hosts": [],
+  "ha_sync_username": ""
+}

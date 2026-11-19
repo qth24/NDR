@@ -1,0 +1,14 @@
+[Unit]
+Description=Put SNIFF interface ens37 (VMnet2/LAN) in promiscuous mode, disable offloads
+Wants=network-online.target
+After=network-online.target
+Before=zeek.service suricata.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip link set ens37 up promisc on
+ExecStart=-/usr/sbin/ethtool -K ens37 gro off lro off tso off gso off
+
+[Install]
+WantedBy=multi-user.target

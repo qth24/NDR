@@ -1,0 +1,87 @@
+- module: zeek
+  capture_loss:
+    enabled: false
+  connection:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/conn.log"]
+  dce_rpc:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/dce_rpc.log"]
+  dhcp:
+    enabled: false
+  dns:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/dns.log"]
+  dpd:
+    enabled: false
+  files:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/files.log"]
+  ftp:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/ftp.log"]
+  http:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/http.log"]
+  intel:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/intel.log"]
+  irc:
+    enabled: false
+  kerberos:
+    enabled: false
+  modbus:
+    enabled: false
+  mysql:
+    enabled: false
+  notice:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/notice.log"]
+  ntp:
+    enabled: false
+  ntlm:
+    enabled: false
+  ocsp:
+    enabled: false
+  pe:
+    enabled: false
+  radius:
+    enabled: false
+  rdp:
+    enabled: false
+  rfb:
+    enabled: false
+  signature:
+    enabled: false
+  sip:
+    enabled: false
+  smb_cmd:
+    enabled: false
+  smb_files:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/smb_files.log"]
+  smb_mapping:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/smb_mapping.log"]
+  smtp:
+    enabled: false
+  snmp:
+    enabled: false
+  socks:
+    enabled: false
+  ssh:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/ssh.log"]
+  ssl:
+    enabled: true
+    var.paths: ["/opt/zeek/logs/current/ssl.log"]
+  stats:
+    enabled: false
+  syslog:
+    enabled: false
+  traceroute:
+    enabled: false
+  tunnel:
+    enabled: false
+  weird:
+    enabled: false

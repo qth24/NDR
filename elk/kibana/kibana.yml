@@ -1,0 +1,23 @@
+logging:
+  appenders:
+    file:
+      type: file
+      fileName: /var/log/kibana/kibana.log
+      layout:
+        type: json
+  root:
+    appenders:
+      - default
+      - file
+pid.file: /run/kibana/kibana.pid
+elasticsearch.hosts: [https://192.168.230.131:9200]
+elasticsearch.serviceAccountToken: "<REDACTED - created by kibana-setup enrollment token>"
+elasticsearch.ssl.certificateAuthorities: [/var/lib/kibana/ca_1794769070861.crt]
+xpack.fleet.outputs: [{id: fleet-default-output, name: default, is_default: true, is_default_monitoring: true, type: elasticsearch, hosts: [https://192.168.230.131:9200], ca_trusted_fingerprint: d6b49a0720be2818b465723fe470816ef6c0d3978a66ba21b03a875cccffa835}]
+server.host: "192.168.230.131"
+server.port: 5601
+server.name: "elk"
+server.publicBaseUrl: "https://192.168.230.131:5601"
+server.ssl.enabled: true
+server.ssl.certificate: /etc/kibana/certs/kibana.crt
+server.ssl.key: /etc/kibana/certs/kibana.key

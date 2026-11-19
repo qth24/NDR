@@ -1,0 +1,14 @@
+network:
+  version: 2
+  ethernets:
+    lan0:
+      match:
+        macaddress: "00:0c:29:42:cb:d6"
+      set-name: lan0
+      dhcp4: false
+      addresses: [192.168.217.129/24]
+      routes:
+        - to: default
+          via: 192.168.217.2
+      nameservers:
+        addresses: [192.168.217.2, 192.168.85.2]

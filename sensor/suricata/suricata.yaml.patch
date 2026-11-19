@@ -1,0 +1,29 @@
+--- /etc/suricata/suricata.yaml.bak-20261115	2026-10-30 07:37:27.000000000 +0000
++++ /etc/suricata/suricata.yaml	2026-11-15 19:03:45.678454249 +0000
+@@ -15,7 +15,7 @@
+ vars:
+   # more specific is better for alert accuracy and performance
+   address-groups:
+-    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"
++    HOME_NET: "[192.168.217.0/24,192.168.230.0/24]"
+     #HOME_NET: "[192.168.0.0/16]"
+     #HOME_NET: "[10.0.0.0/8]"
+     #HOME_NET: "[172.16.0.0/12]"
+@@ -154,7 +154,7 @@
+       # to make the id less predictable.
+ 
+       # enable/disable the community id feature.
+-      community-id: false
++      community-id: true
+       # Seed value for the ID output. Valid values are 0-65535.
+       community-id-seed: 0
+ 
+@@ -659,7 +659,7 @@
+ 
+ # Linux high speed capture support
+ af-packet:
+-  - interface: eth0
++  - interface: ens37
+     # Number of receive threads. "auto" uses the number of cores
+     #threads: auto
+     # Default clusterid. AF_PACKET will load balance packets based on flow.

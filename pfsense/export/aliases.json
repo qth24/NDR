@@ -1,0 +1,10 @@
+[
+  {
+    "id": 0,
+    "name": "blocked_ips",
+    "type": "host",
+    "descr": "NDR auto-block (managed by ELK response script)",
+    "address": [],
+    "detail": []
+  }
+]

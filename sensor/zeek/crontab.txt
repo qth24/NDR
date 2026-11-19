@@ -1,0 +1,1 @@
+*/5 * * * * /opt/zeek/bin/zeekctl cron

@@ -1,0 +1,29 @@
+{
+  "filebeat_writer": {
+    "username": "filebeat_writer",
+    "roles": [
+      "filebeat_writer"
+    ],
+    "full_name": "Filebeat on sensor",
+    "email": null,
+    "enabled": true
+  },
+  "response_reader": {
+    "username": "response_reader",
+    "roles": [
+      "response_reader"
+    ],
+    "full_name": "NDR response script (read-only)",
+    "email": null,
+    "enabled": true
+  },
+  "analyst": {
+    "username": "analyst",
+    "roles": [
+      "analyst"
+    ],
+    "full_name": "SOC analyst (read-only)",
+    "email": null,
+    "enabled": true
+  }
+}

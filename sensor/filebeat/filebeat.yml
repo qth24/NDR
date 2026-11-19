@@ -1,0 +1,28 @@
+filebeat.config.modules:
+  path: ${path.config}/modules.d/*.yml
+  reload.enabled: false
+setup.ilm.enabled: true
+setup.ilm.policy_name: "ndr-filebeat"
+setup.ilm.check_exists: true
+setup.ilm.overwrite: false
+setup.template.settings:
+  index.number_of_shards: 1
+  index.number_of_replicas: 0
+output.elasticsearch:
+  hosts: ["https://192.168.230.131:9200"]
+  username: "filebeat_writer"
+  password: "${ES_PWD}"
+  ssl.enabled: true
+  ssl.certificate_authorities: ["/etc/filebeat/http_ca.crt"]
+  ssl.verification_mode: full
+  preset: balanced
+processors:
+  - add_host_metadata:
+      when.not.contains.tags: forwarded
+logging.level: info
+logging.to_files: true
+logging.files:
+  path: /var/log/filebeat
+  name: filebeat
+  keepfiles: 7
+  permissions: 0640

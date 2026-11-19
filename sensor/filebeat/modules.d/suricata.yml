@@ -1,0 +1,5 @@
+# NDR lab: Suricata EVE JSON
+- module: suricata
+  eve:
+    enabled: true
+    var.paths: ["/var/log/suricata/eve.json"]

@@ -1,6 +1,6 @@
 # NDR Lab with Zeek, Suricata and ELK
 
-A Network Detection and Response (NDR) lab: Zeek, Suricata and the Elastic Stack detect attacks, and pfSense blocks the attacker automatically.
+A Network Detection and Response (NDR): Zeek, Suricata and the Elastic Stack detect attacks, and pfSense blocks the attacker automatically.
 
 ## Problem and scope
 
@@ -47,7 +47,8 @@ The machines are:
 | ELK | Storage, alerting, response script | Ubuntu 26.04.1 | MGMT 192.168.230.131 | Elasticsearch 9.5.6, Kibana 9.5.6 |
 | Kali WAN | External attacker | Kali Linux | 192.168.85.128 | *planned* |
 | Kali LAN | Internal attacker | Kali Linux | 192.168.217.132 | *planned* |
-| Ubuntu victim | DVWA, SSH, FTP (port-forwarded from WAN) | Ubuntu | 192.168.217.129 | *planned* |
+| Ubuntu victim | DVWA, SSH, FTP (port-forwarded from WAN) | Ubuntu 26.04.1 | 192.168.217.129 | Apache 2.4.66, PHP 8.5.4, MariaDB 11.8.6, vsftpd 3.0.5, DVWA |
 | Windows victim | SMB share | Windows | 192.168.217.130 | *planned* |
 
 **Data flow:** Zeek and Suricata write JSON logs on Sensor. Filebeat (`zeek` and `suricata` modules) ships them to Elasticsearch over HTTPS. Kibana Security raises alerts. The response script then calls the pfSense REST API, and the `blocked_ips` rule drops the attacker's traffic.
+
