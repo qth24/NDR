@@ -1,0 +1,28 @@
+[Unit]
+Description=NDR automated response (Elastic Security alerts -> pfSense blocked_ips)
+After=network-online.target elasticsearch.service kibana.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ndr
+Group=ndr
+# Secrets/CAs are handed to the service read-only; the ndr user cannot read /root itself.
+LoadCredential=secrets:/root/.ndr-secrets
+LoadCredential=pfsense-ca:/root/pfsense-ca.crt
+LoadCredential=es-ca:/etc/elasticsearch/certs/http_ca.crt
+# first start was with NDR_ARGS=--dry-run (tested 2026-11-20)
+Environment=NDR_ARGS=
+ExecStart=/usr/bin/python3 -I /opt/ndr/response.py $NDR_ARGS
+StateDirectory=ndr
+StateDirectoryMode=0750
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log/ndr-response.log
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

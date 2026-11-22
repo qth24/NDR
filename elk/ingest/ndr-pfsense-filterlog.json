@@ -1,0 +1,89 @@
+{
+ "description": "NDR: parse pfSense filterlog (syslog CSV) into ECS",
+ "processors": [
+  {
+   "set": {
+    "field": "event.module",
+    "value": "pfsense"
+   }
+  },
+  {
+   "set": {
+    "field": "event.dataset",
+    "value": "pfsense.firewall"
+   }
+  },
+  {
+   "set": {
+    "field": "observer.vendor",
+    "value": "Netgate"
+   }
+  },
+  {
+   "set": {
+    "field": "observer.product",
+    "value": "pfSense"
+   }
+  },
+  {
+   "set": {
+    "field": "observer.type",
+    "value": "firewall"
+   }
+  },
+  {
+   "rename": {
+    "field": "hostname",
+    "target_field": "observer.hostname",
+    "ignore_missing": true
+   }
+  },
+  {
+   "drop": {
+    "if": "ctx.process?.name != 'filterlog'"
+   }
+  },
+  {
+   "script": {
+    "lang": "painless",
+    "source": "\n          String m = ctx.message;\n          if (m == null) { return; }\n          String[] f = m.trim().splitOnToken(',');\n          if (f.length < 9) { return; }\n          ctx.event.kind = 'event';\n          ctx.event.category = ['network'];\n          String action = f[6];\n          ctx.event.action = action;\n          ctx.event.type = action == 'block' ? ['connection','denied'] : ['connection','allowed'];\n          ctx.event.outcome = action == 'block' ? 'failure' : 'success';\n          if (!ctx.containsKey('rule')) { ctx.rule = new HashMap(); }\n          ctx.rule.id = f[3];\n          ctx.rule.ruleset = f[0];\n          if (!ctx.containsKey('observer')) { ctx.observer = new HashMap(); }\n          Map ing = new HashMap(); Map ifc = new HashMap(); ifc.name = f[4]; ing.interface = ifc;\n          ctx.observer.ingress = ing;\n          if (!ctx.containsKey('network')) { ctx.network = new HashMap(); }\n          ctx.network.direction = f[7] == 'in' ? 'inbound' : 'outbound';\n          Map pf = new HashMap(); pf.reason = f[5]; pf.interface = f[4];\n          int i;\n          if (f[8] == '4' && f.length >= 20) {\n            ctx.network.type = 'ipv4';\n            ctx.network.transport = f[16];\n            ctx.network.iana_number = f[15];\n            pf.ttl = f[11];\n            ctx.source = ['ip': f[18]];\n            ctx.destination = ['ip': f[19]];\n            i = 20;\n          } else if (f[8] == '6' && f.length >= 17) {\n            ctx.network.type = 'ipv6';\n            ctx.network.transport = f[12];\n            ctx.network.iana_number = f[13];\n            ctx.source = ['ip': f[15]];\n            ctx.destination = ['ip': f[16]];\n            i = 17;\n          } else { ctx.pfsense = pf; return; }\n          String t = ctx.network.transport;\n          if ((t == 'tcp' || t == 'udp') && f.length > i + 1) {\n            ctx.source.port = Integer.parseInt(f[i]);\n            ctx.destination.port = Integer.parseInt(f[i + 1]);\n            if (t == 'tcp' && f.length > i + 3) { pf.tcp_flags = f[i + 3]; }\n          }\n          ctx.pfsense = pf;\n        "
+   }
+  },
+  {
+   "convert": {
+    "field": "rule.ruleset",
+    "type": "string",
+    "ignore_missing": true
+   }
+  },
+  {
+   "community_id": {
+    "ignore_failure": true
+   }
+  },
+  {
+   "set": {
+    "field": "related.ip",
+    "value": [
+     "{{{source.ip}}}",
+     "{{{destination.ip}}}"
+    ],
+    "if": "ctx.source?.ip != null && ctx.destination?.ip != null"
+   }
+  },
+  {
+   "set": {
+    "field": "event.ingested",
+    "value": "{{{_ingest.timestamp}}}"
+   }
+  }
+ ],
+ "on_failure": [
+  {
+   "set": {
+    "field": "error.message",
+    "value": "{{{ _ingest.on_failure_message }}}"
+   }
+  }
+ ]
+}

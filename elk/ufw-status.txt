@@ -9,4 +9,5 @@ To                         Action      From
 22/tcp                     ALLOW IN    192.168.85.0/24            # SSH NAT tmp
 9200/tcp                   ALLOW IN    192.168.230.130            # ES from sensor
 5601/tcp                   ALLOW IN    192.168.230.0/24           # Kibana MGMT
+192.168.230.131 9001/udp   ALLOW IN    192.168.230.2              # pfSense syslog
 
