@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
 """NDR lab automated response (NT534).
 
-Polls Elastic Security alerts produced by the "NDR - *" rules, decides whether the
-source IP may be blocked, adds it to the pfSense alias `blocked_ips` through the
-pfSense REST API with a TTL, removes it again when the TTL expires, and e-mails a
-notification.
+Polls Elastic Security alerts produced by the "NDR - *" rules and blocks through the
+pfSense REST API, always with a TTL, removing the block again when it expires:
 
-Safety: hard whitelist, WAN-only blocking, TTL on every block, max concurrent
-blocks, reconcile with the real alias on start-up, --dry-run mode.
+- tag `ndr-auto-block`     (phase 5): block the attack SOURCE (source.ip) in alias
+                                      `blocked_ips` (WAN inbound attacks).
+- tag `ndr-auto-block-dst` (phase 6): block the attacker DESTINATION (destination.ip,
+                                      C2 / exfil server) in alias `blocked_dst_ips`
+                                      (LAN egress rule). The infected LAN host
+                                      (source.ip) is never blocked; it is reported
+                                      for manual investigation / isolation.
+- tag `ndr-alert-only`:              log + e-mail, never block.
+
+After an IP is added to an alias, existing pf states involving it are killed (pf is
+stateful: an open UDP/TCP flow would otherwise keep passing until its state expires).
+
+Safety: hard whitelist, WAN-range only (192.168.85.0/24), TTL on every block, max
+concurrent blocks per alias, de-duplication (extend TTL only), reconcile with the
+real aliases on start-up, --dry-run mode.
 
 Secrets are read from a KEY=VALUE file (systemd credential `secrets`, i.e.
 /root/.ndr-secrets on ELK). Nothing secret is ever logged.
@@ -24,23 +35,27 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from email.message import EmailMessage
 
 # --------------------------------------------------------------------------- config
 POLL_SECONDS = 5                    # response loop period
 BLOCK_TTL_SECONDS = int(os.environ.get("NDR_TTL_SECONDS", "600"))  # block duration, then auto-remove
-MAX_CONCURRENT_BLOCKS = 5           # never more IPs than this in blocked_ips
+MAX_CONCURRENT_BLOCKS = 5           # never more IPs than this in EACH alias
 ALERT_LOOKBACK_SECONDS = 900        # how far back to look for unprocessed alerts
 PROCESSED_KEEP_SECONDS = 86400      # forget processed alert ids after this
 APPLY_VERIFY_SECONDS = 15           # wait this long for pf to load the alias after apply
 LIVE_CHECK_SECONDS = 30             # compare live pf table with wanted blocks this often
 
 BLOCKABLE_NETS = ["192.168.85.0/24"]            # WAN: only these sources may be blocked
+BLOCKABLE_DST_NETS = ["192.168.85.0/24"]        # lab "Internet": only these destinations may be blocked
 WHITELIST_IPS = [
     "192.168.85.1",     # host
-    "192.168.85.2",     # VMware NAT gateway
+    "192.168.85.2",     # VMware NAT gateway + DNS of ELK/Sensor/victim (blocking it kills their DNS)
     "192.168.85.87",    # pfSense WAN
+    "192.168.217.2",    # pfSense LAN
+    "192.168.230.2",    # pfSense MGMT
     "192.168.230.131",  # ELK
     "192.168.230.130",  # Sensor
     "192.168.217.129",  # Ubuntu victim
@@ -51,14 +66,18 @@ WHITELIST_NETS = [
     "192.168.230.0/24",  # MGMT
     "127.0.0.0/8",
     "169.254.0.0/16",
+    "0.0.0.0/32",
     "fe80::/10",
     "::1/128",
 ]
 
 TAG_BLOCK = "ndr-auto-block"
+TAG_BLOCK_DST = "ndr-auto-block-dst"
 TAG_ALERT_ONLY = "ndr-alert-only"
 ALERTS_INDEX = ".alerts-security.alerts-default"
-ALIAS_NAME = "blocked_ips"
+ALIAS_NAME = "blocked_ips"          # source blocks (phase 5)
+ALIAS_DST = "blocked_dst_ips"       # destination blocks (phase 6)
+ALIASES = (ALIAS_NAME, ALIAS_DST)
 DETAIL_PREFIX = "NDR auto-block"
 
 ES_URL = "https://192.168.230.131:9200"
@@ -80,12 +99,16 @@ def _in_any(ip, nets):
     return any(ip in ipaddress.ip_network(n) for n in nets)
 
 
+def _whitelisted(ip):
+    return str(ip) in WHITELIST_IPS or _in_any(ip, WHITELIST_NETS)
+
+
 def decide(ip_str, tags, current_blocks, max_blocks=MAX_CONCURRENT_BLOCKS):
-    """Pure blocking policy.
+    """Pure blocking policy for attack SOURCES (alias blocked_ips).
 
     ip_str: source IP of the alert (str or None)
     tags: rule tags of the alert
-    current_blocks: iterable of IPs currently blocked by us
+    current_blocks: iterable of IPs currently blocked by us in blocked_ips
     Returns (action, reason); action in {"block", "extend", "alert_only"}.
     """
     if not ip_str:
@@ -94,7 +117,7 @@ def decide(ip_str, tags, current_blocks, max_blocks=MAX_CONCURRENT_BLOCKS):
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return "alert_only", f"invalid source IP {ip_str!r}"
-    if str(ip) in WHITELIST_IPS or _in_any(ip, WHITELIST_NETS):
+    if _whitelisted(ip):
         return "alert_only", "source is whitelisted (lab infrastructure / LAN / MGMT)"
     if TAG_BLOCK not in (tags or []):
         return "alert_only", f"rule is {TAG_ALERT_ONLY} (not allowed to block)"
@@ -108,6 +131,40 @@ def decide(ip_str, tags, current_blocks, max_blocks=MAX_CONCURRENT_BLOCKS):
     return "block", "WAN source, rule allows auto-block"
 
 
+def decide_dst(ip_str, tags, current_blocks, max_blocks=MAX_CONCURRENT_BLOCKS):
+    """Pure blocking policy for attacker DESTINATIONS (alias blocked_dst_ips).
+
+    ip_str: destination IP of the alert (C2 / exfil server), str or None
+    tags: rule tags of the alert (must contain ndr-auto-block-dst)
+    current_blocks: IPs currently blocked by us in blocked_dst_ips (limit counted per alias)
+    Returns (action, reason); action in {"block", "extend", "alert_only"}.
+    """
+    if not ip_str:
+        return "alert_only", "no destination IP in alert"
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return "alert_only", f"invalid destination IP {ip_str!r}"
+    if _whitelisted(ip):
+        return "alert_only", "destination is whitelisted (lab infrastructure / LAN / MGMT)"
+    if TAG_BLOCK_DST not in (tags or []):
+        return "alert_only", f"rule is not {TAG_BLOCK_DST} (not allowed to block destinations)"
+    if not _in_any(ip, BLOCKABLE_DST_NETS):
+        return "alert_only", "destination outside the lab WAN range 192.168.85.0/24"
+    current = {str(ipaddress.ip_address(x)) for x in current_blocks}
+    if str(ip) in current:
+        return "extend", "destination already blocked, TTL extended"
+    if len(current) >= max_blocks:
+        return "alert_only", f"limit of {max_blocks} concurrent destination blocks reached"
+    return "block", "external C2/exfil destination, rule allows auto-block"
+
+
+def _first(v):
+    if isinstance(v, list):
+        v = v[0] if v else None
+    return str(v) if v not in (None, "") else None
+
+
 def extract_source_ip(alert):
     """Find the attacker IP in an Elastic Security alert document (_source)."""
     # threshold rules: kibana.alert.threshold_result.terms = [{field, value}]
@@ -117,11 +174,18 @@ def extract_source_ip(alert):
             if isinstance(t, dict) and t.get("field") in ("source.ip", "zeek.notice.src"):
                 return str(t.get("value"))
     for path in ("source.ip", "zeek.notice.src", "kibana.alert.ancestors.source.ip"):
-        v = _get(alert, path)
-        if isinstance(v, list):
-            v = v[0] if v else None
+        v = _first(_get(alert, path))
         if v:
-            return str(v)
+            return v
+    return None
+
+
+def extract_destination_ip(alert):
+    """Find the C2 / exfil server (destination) in an alert or original event (_source)."""
+    for path in ("destination.ip", "zeek.notice.dst", "zeek.notice.id.resp_h"):
+        v = _first(_get(alert, path))
+        if v:
+            return v
     return None
 
 
@@ -147,6 +211,17 @@ def _get(doc, dotted):
     return cur
 
 
+def migrate_state(d):
+    """Old (phase 5) state: {"blocks": {ip: {...}}} -> {"blocks": {alias: {ip: {...}}}}."""
+    blocks = d.get("blocks") or {}
+    if d.get("version") == 2 or (blocks and all(k in ALIASES for k in blocks)):
+        by_alias = {a: dict(blocks.get(a) or {}) for a in ALIASES}
+    else:
+        by_alias = {a: {} for a in ALIASES}
+        by_alias[ALIAS_NAME] = dict(blocks)        # every phase-5 block was a source block
+    return by_alias
+
+
 # --------------------------------------------------------------------------- helpers
 def read_secrets(path=SECRETS_FILE):
     env = {}
@@ -168,26 +243,41 @@ def iso(ts):
 
 
 class State:
+    """Blocks per alias + processed alert ids, persisted as JSON (version 2).
+
+    `blocks` (property) is the blocked_ips dict, kept for phase-5 code/tests.
+    """
+
     def __init__(self, path=STATE_FILE):
         self.path = path
-        self.blocks = {}      # ip -> {"expires": ts, "since": ts, "rule": str}
-        self.processed = {}   # alert_id -> ts
+        self.by_alias = {a: {} for a in ALIASES}   # alias -> ip -> {"expires", "since", "rule", ...}
+        self.processed = {}                         # alert_id -> ts
         self.fresh = not os.path.exists(path)
+        self.migrated = False
         self.load()
+
+    @property
+    def blocks(self):
+        return self.by_alias[ALIAS_NAME]
+
+    @blocks.setter
+    def blocks(self, value):
+        self.by_alias[ALIAS_NAME] = value
 
     def load(self):
         try:
             with open(self.path) as f:
                 d = json.load(f)
-            self.blocks = d.get("blocks", {})
-            self.processed = d.get("processed", {})
         except FileNotFoundError:
-            pass
+            return
+        self.migrated = d.get("version") != 2
+        self.by_alias = migrate_state(d)
+        self.processed = d.get("processed", {})
 
     def save(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"blocks": self.blocks, "processed": self.processed}, f, indent=1)
+            json.dump({"version": 2, "blocks": self.by_alias, "processed": self.processed}, f, indent=1)
         os.replace(tmp, self.path)
 
     def prune(self):
@@ -197,16 +287,25 @@ class State:
 
 # --------------------------------------------------------------------------- pfSense
 class PfSense:
-    def __init__(self, secrets, dry_run=False):
+    """REST API client bound to ONE alias (blocked_ips or blocked_dst_ips)."""
+
+    def __init__(self, secrets, dry_run=False, alias=ALIAS_NAME):
         self.url = secrets["PFSENSE_API_URL"].rstrip("/")
         self.key = secrets["PFSENSE_API_KEY"]
         self.ctx = ssl.create_default_context(cafile=PFSENSE_CA or secrets["PFSENSE_CA_FILE"])
         self.dry_run = dry_run
+        self.name = alias
 
     def _api(self, method, path, body=None):
+        # RESTAPI reads parameters ONLY from the body when Content-Type: application/json is
+        # sent; with that header a query-string filter is silently ignored (GET returns all
+        # objects). So the header goes out only together with a body.
+        headers = {"x-api-key": self.key}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.url + path, method=method,
                                      data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"x-api-key": self.key, "Content-Type": "application/json"})
+                                     headers=headers)
         try:
             with urllib.request.urlopen(req, context=self.ctx, timeout=30) as r:
                 return json.load(r)
@@ -215,9 +314,9 @@ class PfSense:
 
     def alias(self):
         for a in self._api("GET", "/api/v2/firewall/aliases")["data"]:
-            if a["name"] == ALIAS_NAME:
+            if a["name"] == self.name:
                 return a
-        raise RuntimeError(f"alias {ALIAS_NAME} not found")
+        raise RuntimeError(f"alias {self.name} not found")
 
     def addresses(self):
         return list(self.alias().get("address") or [])
@@ -225,7 +324,7 @@ class PfSense:
     def live(self):
         """Entries of the pf table actually loaded in the firewall (not the config)."""
         for t in self._api("GET", "/api/v2/diagnostics/tables")["data"]:
-            if t.get("name") == ALIAS_NAME:
+            if t.get("name") == self.name:
                 return {str(x) for x in (t.get("entries") or [])}
         return set()
 
@@ -235,7 +334,7 @@ class PfSense:
 
     def _apply_wait(self, want):
         """Apply and wait until the live pf table equals `want`."""
-        self._api("POST", "/api/v2/firewall/apply")
+        self._api("POST", "/api/v2/firewall/apply", {})
         for _ in range(APPLY_VERIFY_SECONDS):
             time.sleep(1)
             if self.live() == set(want):
@@ -255,14 +354,14 @@ class PfSense:
             if self._apply_wait(addr):
                 return True
         log.warning("pf table %s out of sync with alias (live=%s, want=%s) -> forcing reload",
-                    ALIAS_NAME, sorted(self.live()), sorted(addr))
+                    self.name, sorted(self.live()), sorted(addr))
         if addr:
             self._patch([], [])          # different ruleset -> real reload ...
             self._apply_wait([])
             self._patch(addr, det)       # ... then the wanted one -> real reload again
             ok = self._apply_wait(addr)
         else:
-            self._api("DELETE", f"/api/v2/diagnostics/table?id={ALIAS_NAME}")   # flush stale entries
+            self._api("DELETE", "/api/v2/diagnostics/table?" + urllib.parse.urlencode({"id": self.name}))
             ok = self.live() == set()
         log.log(logging.INFO if ok else logging.ERROR, "forced reload %s: live=%s",
                 "ok" if ok else "FAILED", sorted(self.live()))
@@ -273,9 +372,41 @@ class PfSense:
         addr, det = list(a.get("address") or []), list(a.get("detail") or [])
         return addr, (det + [""] * len(addr))[:len(addr)]
 
+    def kill_states(self, ip):
+        """Kill existing pf states whose source or destination IP is `ip`.
+
+        Each filter is first run as GET and every returned state is checked
+        client-side; if anything unrelated comes back nothing is deleted. The
+        DELETE always carries a filter (an unfiltered/all=true DELETE would
+        reset the whole state table). Returns the number of states killed.
+        """
+        if self.dry_run:
+            log.info("[dry-run] would kill pf states of %s", ip)
+            return 0
+
+        def involves(s):
+            return any(str(s.get(f) or "").split(":")[0] == ip for f in ("source", "destination"))
+
+        killed = 0
+        for field in ("source", "destination"):
+            for q in ({f"{field}__startswith": f"{ip}:"}, {field: ip}):
+                found = self._api("GET", "/api/v2/firewall/states?"
+                                  + urllib.parse.urlencode(dict(q, limit=0)))["data"] or []
+                if any(not involves(s) for s in found):
+                    log.error("kill_states: filter %s returned unrelated states -> skipped (nothing deleted)", q)
+                    continue
+                if not found:
+                    continue
+                gone = self._api("DELETE", "/api/v2/firewall/states", q)["data"] or []
+                if any(not involves(s) for s in gone):
+                    log.error("kill_states: DELETE %s also hit unrelated states: %s", q, gone)
+                killed += len(gone)
+        log.info("killed %d pf state(s) of %s", killed, ip)
+        return killed
+
     def add(self, ip, note):
         if self.dry_run:
-            log.info("[dry-run] would add %s to %s", ip, ALIAS_NAME)
+            log.info("[dry-run] would add %s to %s", ip, self.name)
             return True
         addr, det = self._current()
         if ip not in addr:
@@ -285,12 +416,12 @@ class PfSense:
         ok = ip in self.addresses() and ip in self.live()
         if not ok:
             log.error("verification failed: %s not enforced in %s after add (alias=%s live=%s)",
-                      ip, ALIAS_NAME, self.addresses(), sorted(self.live()))
+                      ip, self.name, self.addresses(), sorted(self.live()))
         return ok
 
     def remove(self, ip):
         if self.dry_run:
-            log.info("[dry-run] would remove %s from %s", ip, ALIAS_NAME)
+            log.info("[dry-run] would remove %s from %s", ip, self.name)
             return True
         addr, det = self._current()
         if ip in addr:
@@ -301,7 +432,7 @@ class PfSense:
         ok = ip not in self.addresses() and ip not in self.live()
         if not ok:
             log.error("verification failed: %s still in %s after remove (alias=%s live=%s)",
-                      ip, ALIAS_NAME, self.addresses(), sorted(self.live()))
+                      ip, self.name, self.addresses(), sorted(self.live()))
         return ok
 
 
@@ -312,21 +443,36 @@ class Alerts:
             f"{ES_USER}:{secrets[ES_PASSWORD_KEY]}".encode()).decode()
         self.ctx = ssl.create_default_context(cafile=ES_CA)
 
+    def _req(self, method, path, body=None):
+        req = urllib.request.Request(f"{ES_URL}/{path}", method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Authorization": self.auth, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, context=self.ctx, timeout=30) as r:
+            return json.load(r)
+
     def fetch(self, since_ts):
         q = {
             "size": 200,
             "sort": [{"@timestamp": "asc"}],
             "query": {"bool": {"filter": [
-                {"terms": {"kibana.alert.rule.tags": [TAG_BLOCK, TAG_ALERT_ONLY]}},
+                {"terms": {"kibana.alert.rule.tags": [TAG_BLOCK, TAG_BLOCK_DST, TAG_ALERT_ONLY]}},
                 {"range": {"@timestamp": {"gte": int(since_ts * 1000), "format": "epoch_millis"}}},
             ]}},
         }
-        req = urllib.request.Request(f"{ES_URL}/{ALERTS_INDEX}/_search", method="POST",
-                                     data=json.dumps(q).encode(),
-                                     headers={"Authorization": self.auth, "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, context=self.ctx, timeout=30) as r:
-            hits = json.load(r)["hits"]["hits"]
+        hits = self._req("POST", f"{ALERTS_INDEX}/_search", q)["hits"]["hits"]
         return [(h["_id"], h["_source"]) for h in hits]
+
+    def original_events(self, alert):
+        """Source documents of an alert (kibana.alert.ancestors -> {index, id})."""
+        anc = _get(alert, "kibana.alert.ancestors")
+        out = []
+        for a in anc if isinstance(anc, list) else []:
+            if isinstance(a, dict) and a.get("id") and a.get("index") and a.get("type", "event") == "event":
+                try:
+                    out.append(self._req("GET", f"{urllib.parse.quote(a['index'])}/_doc/{urllib.parse.quote(a['id'])}")["_source"])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cannot read original event %s/%s: %s", a["index"], a["id"], e)
+        return out
 
 
 # --------------------------------------------------------------------------- e-mail
@@ -370,72 +516,87 @@ class Responder:
         self.dry_run = dry_run
         # dry-run keeps its own state so simulated blocks are never replayed for real
         self.state = State(STATE_FILE.replace(".json", "-dryrun.json") if dry_run else STATE_FILE)
-        self.pf = PfSense(secrets, dry_run)
+        self.pf = PfSense(secrets, dry_run, ALIAS_NAME)
+        self.pf_dst = PfSense(secrets, dry_run, ALIAS_DST)
         self.alerts = Alerts(secrets)
         self.mail = Mailer(secrets)
         self.started = now()
         self.last_live_check = 0.0
 
+    def _clients(self):
+        """(alias, client, blocks-dict) for every alias this instance manages."""
+        out = [(ALIAS_NAME, self.pf, self.state.by_alias[ALIAS_NAME])]
+        if getattr(self, "pf_dst", None) is not None:
+            out.append((ALIAS_DST, self.pf_dst, self.state.by_alias[ALIAS_DST]))
+        return out
+
     def reconcile(self):
-        """Make alias and state agree; never leave orphan IPs behind."""
-        try:
-            real = set(self.pf.addresses())
-        except Exception as e:
-            log.error("reconcile: cannot read alias: %s", e)
-            return
-        for ip in sorted(real - set(self.state.blocks)):
-            log.warning("reconcile: orphan %s in %s (not in state) -> removing", ip, ALIAS_NAME)
-            self.pf.remove(ip)
-        for ip, b in list(self.state.blocks.items()):
-            if b["expires"] <= now():
-                continue  # expiry loop removes it
-            if ip not in real and not self.dry_run:
-                log.warning("reconcile: %s in state but not in alias -> re-adding until %s", ip, iso(b["expires"]))
-                self.pf.add(ip, b.get("rule", ""))
+        """Make aliases and state agree; never leave orphan IPs behind."""
+        for alias, pf, blocks in self._clients():
+            try:
+                real = set(pf.addresses())
+            except Exception as e:
+                log.error("reconcile: cannot read alias %s: %s", alias, e)
+                continue
+            for ip in sorted(real - set(blocks)):
+                log.warning("reconcile: orphan %s in %s (not in state) -> removing", ip, alias)
+                pf.remove(ip)
+            for ip, b in list(blocks.items()):
+                if b["expires"] <= now():
+                    continue  # expiry loop removes it
+                if ip not in real and not self.dry_run:
+                    log.warning("reconcile: %s in state but not in alias %s -> re-adding until %s",
+                                ip, alias, iso(b["expires"]))
+                    pf.add(ip, b.get("rule", ""))
         self.state.save()
 
     def check_enforced(self):
-        """Every LIVE_CHECK_SECONDS: honour manual unblocks, then make the live pf table equal the alias."""
+        """Every LIVE_CHECK_SECONDS: honour manual unblocks, then make each live pf table equal its alias."""
         if self.dry_run or now() - self.last_live_check < LIVE_CHECK_SECONDS:
             return
         self.last_live_check = now()
-        want = {ip for ip, b in self.state.blocks.items() if b["expires"] > now()}
-        live, alias = self.pf.live(), set(self.pf.addresses())
-        # Manual unblock by an operator = IP removed from the alias config
-        # (Firewall > Aliases, or ndr-blocked-ips.py remove). Respect it: forget the
-        # block instead of re-adding it. (A pf-only drift keeps the IP in the alias.)
-        for ip in sorted(want - alias):
-            b = self.state.blocks.pop(ip)
-            want.discard(ip)
-            log.warning("manual unblock detected: %s removed from alias %s by operator -> dropped from state",
-                        ip, ALIAS_NAME)
-            self.mail.send(f"[NDR] {ip} unblocked manually",
-                           f"IP {ip} was removed from {ALIAS_NAME} by an operator at {iso(now())}.\n"
-                           f"Rule: {b.get('rule')}\nBlocked since: {iso(b['since'])}\n")
-        self.state.save()
-        # Target = the alias config (what the operator sees; it contains all our blocks).
-        if live == alias:
-            return
-        log.warning("enforcement drift: alias=%s live=%s -> resync pf to the alias",
-                    sorted(alias), sorted(live))
-        addr, det = self.pf._current()
-        self.pf.sync(addr, det, force=True)   # plain apply is a no-op when only pf drifted
+        for alias, pf, blocks in self._clients():
+            want = {ip for ip, b in blocks.items() if b["expires"] > now()}
+            live, cfg = pf.live(), set(pf.addresses())
+            # Manual unblock by an operator = IP removed from the alias config
+            # (Firewall > Aliases, or ndr-blocked-ips.py remove). Respect it: forget the
+            # block instead of re-adding it. (A pf-only drift keeps the IP in the alias.)
+            for ip in sorted(want - cfg):
+                b = blocks.pop(ip)
+                want.discard(ip)
+                log.warning("manual unblock detected: %s removed from alias %s by operator -> dropped from state",
+                            ip, alias)
+                self.mail.send(f"[NDR] {ip} unblocked manually",
+                               f"IP {ip} was removed from {alias} by an operator at {iso(now())}.\n"
+                               f"Rule: {b.get('rule')}\nBlocked since: {iso(b['since'])}\n")
+            self.state.save()
+            # Target = the alias config (what the operator sees; it contains all our blocks).
+            if live == cfg:
+                continue
+            log.warning("enforcement drift on %s: alias=%s live=%s -> resync pf to the alias",
+                        alias, sorted(cfg), sorted(live))
+            addr, det = pf._current()
+            pf.sync(addr, det, force=True)   # plain apply is a no-op when only pf drifted
 
     def expire(self):
-        for ip, b in list(self.state.blocks.items()):
-            if b["expires"] <= now():
-                ok = self.pf.remove(ip)
-                log.info("unblock %s (TTL expired) ok=%s", ip, ok)
-                if ok:
-                    del self.state.blocks[ip]
-                    self.state.save()
-                    self.mail.send(f"[NDR] Unblocked {ip}",
-                                   f"IP {ip} was removed from {ALIAS_NAME} at {iso(now())} (TTL expired).\n"
-                                   f"Rule: {b.get('rule')}\nBlocked since: {iso(b['since'])}\n")
+        for alias, pf, blocks in self._clients():
+            for ip, b in list(blocks.items()):
+                if b["expires"] <= now():
+                    ok = pf.remove(ip)
+                    log.info("unblock %s from %s (TTL expired) ok=%s", ip, alias, ok)
+                    if ok:
+                        del blocks[ip]
+                        self.state.save()
+                        extra = f"Infected host: {b.get('infected')}\n" if b.get("infected") else ""
+                        self.mail.send(f"[NDR] Unblocked {ip} ({alias})",
+                                       f"IP {ip} was removed from {alias} at {iso(now())} (TTL expired).\n"
+                                       f"Rule: {b.get('rule')}\nBlocked since: {iso(b['since'])}\n{extra}")
 
     def handle(self, alert_id, a):
-        rule = _get(a, "kibana.alert.rule.name") or "?"
         tags = _get(a, "kibana.alert.rule.tags") or []
+        if TAG_BLOCK_DST in tags:
+            return self.handle_dst(alert_id, a)
+        rule = _get(a, "kibana.alert.rule.name") or "?"
         ip = extract_source_ip(a)
         ts = _get(a, "@timestamp")
         action, reason = decide(ip, tags, self.state.blocks.keys())
@@ -447,6 +608,7 @@ class Responder:
                 self.state.blocks[ip] = {"expires": exp, "since": now(), "rule": rule}
                 log.info("%s %s until %s", "[dry-run] would block" if self.dry_run else "BLOCKED", ip, iso(exp))
                 result = f"BLOCKED for {BLOCK_TTL_SECONDS} s (until {iso(exp)})"
+                self._kill_states(self.pf, ip)
             else:
                 result = "block FAILED (see log)"
         elif action == "extend":
@@ -459,6 +621,59 @@ class Responder:
                        f"Attack:  {rule}\nSource:  {ip}\nAlert time: {ts}\nAction:  {result}\n"
                        f"Reason:  {reason}\nTTL:     {BLOCK_TTL_SECONDS} s\nAlert id: {alert_id}\n"
                        f"{'(dry-run, no API call)' if self.dry_run else ''}\n")
+
+    def handle_dst(self, alert_id, a):
+        """ndr-auto-block-dst: block the C2/exfil server, report the infected host."""
+        rule = _get(a, "kibana.alert.rule.name") or "?"
+        tags = _get(a, "kibana.alert.rule.tags") or []
+        ts = _get(a, "@timestamp")
+        infected = extract_source_ip(a)
+        dst = extract_destination_ip(a)
+        if not dst and hasattr(self, "alerts"):
+            # alert without destination.ip: look it up in the original event(s)
+            for ev in self.alerts.original_events(a):
+                dst = extract_destination_ip(ev)
+                infected = infected or extract_source_ip(ev)
+                if dst:
+                    log.info("alert %s: destination %s taken from original event", alert_id, dst)
+                    break
+        blocks = self.state.by_alias[ALIAS_DST]
+        action, reason = decide_dst(dst, tags, blocks.keys())
+        log.info("alert %s rule=%r infected=%s dst=%s tags=%s -> %s (%s)",
+                 alert_id, rule, infected, dst, tags, action, reason)
+        exp = now() + BLOCK_TTL_SECONDS
+        if action == "block":
+            ok = self.pf_dst.add(dst, f"{rule} infected={infected} {iso(now())}")
+            if ok:
+                blocks[dst] = {"expires": exp, "since": now(), "rule": rule, "infected": infected}
+                log.info("%s destination %s in %s until %s (infected host %s)",
+                         "[dry-run] would block" if self.dry_run else "BLOCKED", dst, ALIAS_DST, iso(exp), infected)
+                result = f"destination BLOCKED in {ALIAS_DST} for {BLOCK_TTL_SECONDS} s (until {iso(exp)})"
+                self._kill_states(self.pf_dst, dst)
+            else:
+                result = "block FAILED (see log)"
+        elif action == "extend":
+            blocks[dst]["expires"] = exp
+            result = f"destination already blocked, TTL extended until {iso(exp)}"
+        else:
+            result = f"NOT blocked: {reason}"
+        self.state.save()
+        verdict = "blocked" if action != "alert_only" else "not blocked"
+        self.mail.send(f"[NDR] {rule}: destination {dst} {verdict} - infected host {infected}",
+                       f"Attack:        {rule}\n"
+                       f"Infected host: {infected}  (source.ip)\n"
+                       f"Destination:   {dst}  (C2 / exfil server, destination.ip)\n"
+                       f"Alert time:    {ts}\nAction:        {result}\nReason:        {reason}\n"
+                       f"TTL:           {BLOCK_TTL_SECONDS} s\nAlert id:      {alert_id}\n\n"
+                       f"ACTION REQUIRED: investigate the infected host {infected} and isolate it manually\n"
+                       f"if confirmed (it is NOT isolated automatically).\n"
+                       f"{'(dry-run, no API call)' if self.dry_run else ''}\n")
+
+    def _kill_states(self, pf, ip):
+        try:
+            pf.kill_states(ip)
+        except Exception as e:  # blocking already succeeded; never fail because of this
+            log.error("kill_states %s failed: %s: %s", ip, type(e).__name__, e)
 
     def baseline(self):
         """First start (no state file): mark existing alerts as processed, act only on new ones."""
@@ -481,8 +696,10 @@ class Responder:
                 self.state.save()
 
     def run(self, once=False):
-        log.info("ndr-response starting (dry_run=%s, ttl=%ss, max=%s, poll=%ss)",
-                 self.dry_run, BLOCK_TTL_SECONDS, MAX_CONCURRENT_BLOCKS, POLL_SECONDS)
+        log.info("ndr-response starting (dry_run=%s, ttl=%ss, max=%s per alias, aliases=%s, poll=%ss)",
+                 self.dry_run, BLOCK_TTL_SECONDS, MAX_CONCURRENT_BLOCKS, ",".join(ALIASES), POLL_SECONDS)
+        if self.state.migrated:
+            log.info("state file migrated to version 2 (blocks per alias)")
         if self.state.fresh:
             self.baseline()
         self.reconcile()

@@ -115,5 +115,148 @@ class Enforcement(unittest.TestCase):
         self.assertIsNone(rr.pf.synced)
 
 
+# ----------------------------------------------------------------------------- phase 6
+DST = [r.TAG_BLOCK_DST]
+
+
+class DstPolicy(unittest.TestCase):
+    def test_blocks_kali_destination(self):
+        self.assertEqual(r.decide_dst("192.168.85.136", DST, [])[0], "block")
+
+    def test_never_blocks_whitelisted_destinations(self):
+        for ip in ["192.168.85.1", "192.168.85.2", "192.168.85.87", "192.168.217.2"]:
+            with self.subTest(ip=ip):
+                self.assertEqual(r.decide_dst(ip, DST, [])[0], "alert_only")
+
+    def test_never_blocks_lan_mgmt_loopback_destinations(self):
+        for ip in ["192.168.217.129", "192.168.217.50", "192.168.230.1", "192.168.230.131",
+                   "192.168.230.2", "127.0.0.1", "127.1.2.3", "::1", "fe80::1", "169.254.9.9", "0.0.0.0"]:
+            with self.subTest(ip=ip):
+                self.assertEqual(r.decide_dst(ip, DST, [])[0], "alert_only")
+
+    def test_destination_outside_lab_wan_not_blocked(self):
+        for ip in ["8.8.8.8", "185.125.190.123", "10.0.0.5", "192.168.86.10"]:
+            with self.subTest(ip=ip):
+                self.assertEqual(r.decide_dst(ip, DST, [])[0], "alert_only")
+
+    def test_missing_or_bad_destination(self):
+        self.assertEqual(r.decide_dst(None, DST, [])[0], "alert_only")
+        self.assertEqual(r.decide_dst("", DST, [])[0], "alert_only")
+        self.assertEqual(r.decide_dst("not-an-ip", DST, [])[0], "alert_only")
+
+    def test_needs_dst_tag(self):
+        self.assertEqual(r.decide_dst("192.168.85.136", AUTO, [])[0], "alert_only")
+        self.assertEqual(r.decide_dst("192.168.85.136", ONLY, [])[0], "alert_only")
+
+    def test_already_blocked_extends(self):
+        self.assertEqual(r.decide_dst("192.168.85.136", DST, ["192.168.85.136"])[0], "extend")
+
+    def test_limit_of_5_per_alias(self):
+        full = [f"192.168.85.{i}" for i in range(140, 145)]
+        self.assertEqual(r.decide_dst("192.168.85.136", DST, full)[0], "alert_only")
+        self.assertEqual(r.decide_dst("192.168.85.136", DST, full[:4])[0], "block")
+        # a full blocked_ips does not limit blocked_dst_ips and vice versa
+        self.assertEqual(r.decide("192.168.85.136", AUTO, [])[0], "block")
+        self.assertEqual(r.decide_dst("192.168.85.150", DST, [])[0], "block")
+
+
+class ExtractDst(unittest.TestCase):
+    def test_flat_and_nested(self):
+        self.assertEqual(r.extract_destination_ip({"destination.ip": "192.168.85.136"}), "192.168.85.136")
+        self.assertEqual(r.extract_destination_ip({"destination": {"ip": "192.168.85.136"}}), "192.168.85.136")
+
+    def test_zeek_notice_dst(self):
+        self.assertEqual(r.extract_destination_ip({"zeek": {"notice": {"dst": "192.168.85.136"}}}), "192.168.85.136")
+
+    def test_none(self):
+        self.assertIsNone(r.extract_destination_ip({"source": {"ip": "192.168.217.129"}}))
+
+
+class FakePfDst(FakePf):
+    def __init__(self, alias=(), live=()):
+        super().__init__(alias, live)
+        self.added, self.killed = [], []
+    def add(self, ip, note):
+        self.added.append(ip); self.a.append(ip); self.l.add(ip); return True
+    def remove(self, ip):
+        self.a.remove(ip); self.l.discard(ip); return True
+    def kill_states(self, ip):
+        self.killed.append(ip); return 2
+
+
+def alert(src, dst, tags=DST, rule="NDR - C2 beaconing"):
+    a = {"@timestamp": "2026-11-22T00:00:00Z",
+         "kibana.alert.rule.name": rule, "kibana.alert.rule.tags": list(tags), "source.ip": src}
+    if dst is not None:
+        a["destination.ip"] = dst
+    return a
+
+
+class DstHandling(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.rr = responder({}, alias=[], live=[], tmpdir=self.tmp)
+        self.rr.pf_dst = FakePfDst()
+
+    def test_blocks_destination_not_infected_host(self):
+        self.rr.handle("a1", alert("192.168.217.129", "192.168.85.136"))
+        self.assertEqual(self.rr.pf_dst.added, ["192.168.85.136"])
+        self.assertEqual(self.rr.pf_dst.killed, ["192.168.85.136"])
+        self.assertEqual(self.rr.pf.a, [])                       # blocked_ips untouched
+        b = self.rr.state.by_alias[r.ALIAS_DST]["192.168.85.136"]
+        self.assertEqual(b["infected"], "192.168.217.129")
+        self.assertIn("infected host 192.168.217.129", self.rr.mail.sent[-1])
+
+    def test_missing_destination_never_blocks(self):
+        self.rr.handle("a2", alert("192.168.217.129", None))
+        self.assertEqual(self.rr.pf_dst.added, [])
+        self.assertEqual(self.rr.pf.a, [])
+        self.assertEqual(self.rr.state.by_alias[r.ALIAS_DST], {})
+
+    def test_whitelisted_destination_alert_only(self):
+        self.rr.handle("a3", alert("192.168.217.129", "192.168.85.1"))
+        self.assertEqual(self.rr.pf_dst.added, [])
+        self.assertIn("not blocked", self.rr.mail.sent[-1])
+
+    def test_duplicate_extends_only(self):
+        self.rr.handle("a4", alert("192.168.217.129", "192.168.85.136"))
+        first = self.rr.state.by_alias[r.ALIAS_DST]["192.168.85.136"]["expires"]
+        self.rr.handle("a5", alert("192.168.217.129", "192.168.85.136"))
+        self.assertEqual(self.rr.pf_dst.added, ["192.168.85.136"])
+        self.assertGreaterEqual(self.rr.state.by_alias[r.ALIAS_DST]["192.168.85.136"]["expires"], first)
+
+    def test_expire_removes_from_dst_alias(self):
+        self.rr.handle("a6", alert("192.168.217.129", "192.168.85.136"))
+        self.rr.state.by_alias[r.ALIAS_DST]["192.168.85.136"]["expires"] = r.now() - 1
+        self.rr.expire()
+        self.assertEqual(self.rr.pf_dst.a, [])
+        self.assertEqual(self.rr.state.by_alias[r.ALIAS_DST], {})
+
+
+class StateMigration(unittest.TestCase):
+    def test_migrates_phase5_state(self):
+        import json, tempfile
+        p = os.path.join(tempfile.mkdtemp(), "state.json")
+        old = {"blocks": {"192.168.85.136": {"expires": 1, "since": 0, "rule": "x"}}, "processed": {"id1": 5}}
+        with open(p, "w") as f:
+            json.dump(old, f)
+        st = r.State(p)
+        self.assertTrue(st.migrated)
+        self.assertEqual(st.by_alias[r.ALIAS_NAME], old["blocks"])
+        self.assertEqual(st.by_alias[r.ALIAS_DST], {})
+        self.assertEqual(st.blocks, old["blocks"])
+        self.assertEqual(st.processed, {"id1": 5})
+        st.save()
+        with open(p) as f:
+            new = json.load(f)
+        self.assertEqual(new["version"], 2)
+        self.assertEqual(set(new["blocks"]), {r.ALIAS_NAME, r.ALIAS_DST})
+        self.assertFalse(r.State(p).migrated)
+
+    def test_empty_phase5_state(self):
+        self.assertEqual(r.migrate_state({"blocks": {}, "processed": {}}), {r.ALIAS_NAME: {}, r.ALIAS_DST: {}})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

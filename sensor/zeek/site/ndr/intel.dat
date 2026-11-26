@@ -1,0 +1,3 @@
+#fields	indicator	indicator_type	meta.source	meta.do_notice	meta.desc
+192.168.85.136	Intel::ADDR	ndr-lab	T	Lab C2 / attacker DNS server (Kali WAN)
+ndr-lab.test	Intel::DOMAIN	ndr-lab	T	Lab attacker domain (DNS tunneling, suffix-matched by ndr/intel.zeek)

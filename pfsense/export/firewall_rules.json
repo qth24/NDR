@@ -30,7 +30,12 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": null
+    "tracker": 1413240958,
+    "associated_rule_id": null,
+    "created_time": 1794921817,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1794921817,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
     "id": 1,
@@ -63,10 +68,53 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": null
+    "tracker": 1285646161,
+    "associated_rule_id": null,
+    "created_time": 1794921817,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1794921817,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
     "id": 2,
+    "type": "block",
+    "interface": [
+      "lan"
+    ],
+    "ipprotocol": "inet",
+    "protocol": null,
+    "icmptype": null,
+    "source": "any",
+    "source_port": null,
+    "destination": "blocked_dst_ips",
+    "destination_port": null,
+    "descr": "NDR block blocked_dst_ips (LAN egress)",
+    "disabled": false,
+    "log": true,
+    "dscp": null,
+    "tag": "",
+    "statetype": "keep state",
+    "tcp_flags_any": false,
+    "tcp_flags_out_of": null,
+    "tcp_flags_set": null,
+    "gateway": null,
+    "sched": null,
+    "dnpipe": null,
+    "pdnpipe": null,
+    "defaultqueue": null,
+    "ackqueue": null,
+    "floating": false,
+    "quick": null,
+    "direction": null,
+    "tracker": 1795204088,
+    "associated_rule_id": null,
+    "created_time": 1795204088,
+    "created_by": "@192.168.230.131 (API)",
+    "updated_time": 1795204088,
+    "updated_by": "admin@192.168.230.131 (API)"
+  },
+  {
+    "id": 3,
     "type": "block",
     "interface": [
       "lan"
@@ -96,10 +144,15 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": null
+    "tracker": 1421625313,
+    "associated_rule_id": null,
+    "created_time": 1794921817,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1794921817,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 3,
+    "id": 4,
     "type": "pass",
     "interface": [
       "lan"
@@ -129,10 +182,15 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": null
+    "tracker": 1629163119,
+    "associated_rule_id": null,
+    "created_time": 1794921817,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1794921817,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 4,
+    "id": 5,
     "type": "pass",
     "interface": [
       "lan"
@@ -162,10 +220,15 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": null
+    "tracker": 1430684506,
+    "associated_rule_id": null,
+    "created_time": 1794921817,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1794921817,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 5,
+    "id": 6,
     "type": "pass",
     "interface": [
       "opt1"
@@ -195,10 +258,15 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": null
+    "tracker": 1734571340,
+    "associated_rule_id": null,
+    "created_time": 1794921817,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1794921817,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 6,
+    "id": 7,
     "type": "pass",
     "interface": [
       "wan"
@@ -228,10 +296,15 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": "nat_6afeb38029e315.26057804"
+    "tracker": 1795076992,
+    "associated_rule_id": "nat_6afeb38029e315.26057804",
+    "created_time": 1795076992,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1795076992,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 7,
+    "id": 8,
     "type": "pass",
     "interface": [
       "wan"
@@ -261,10 +334,15 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": "nat_6afeb38081d510.73813238"
+    "tracker": 1795076992,
+    "associated_rule_id": "nat_6afeb38081d510.73813238",
+    "created_time": 1795076992,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1795076992,
+    "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 8,
+    "id": 9,
     "type": "pass",
     "interface": [
       "wan"
@@ -294,6 +372,11 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "associated_rule_id": "nat_6afeb380b74b42.75349260"
+    "tracker": 1795076992,
+    "associated_rule_id": "nat_6afeb380b74b42.75349260",
+    "created_time": 1795076992,
+    "created_by": "admin@192.168.230.131 (API)",
+    "updated_time": 1795076992,
+    "updated_by": "admin@192.168.230.131 (API)"
   }
 ]

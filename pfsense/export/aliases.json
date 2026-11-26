@@ -6,5 +6,13 @@
     "descr": "NDR auto-block (managed by ELK response script)",
     "address": [],
     "detail": []
+  },
+  {
+    "id": 1,
+    "name": "blocked_dst_ips",
+    "type": "host",
+    "descr": "NDR: C2/exfil destinations (auto, TTL)",
+    "address": [],
+    "detail": []
   }
 ]
