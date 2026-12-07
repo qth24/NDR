@@ -1,0 +1,24 @@
+[Unit]
+Description=Publish NDR response events to Elastic Security Cases
+Wants=network-online.target
+After=network-online.target kibana.service ndr-response.service
+
+[Service]
+Type=simple
+User=ndr
+Group=ndr
+LoadCredential=kibana-api-key:/root/ndr-cases-api-key
+LoadCredential=kibana-ca:/etc/ndr/kibana-ui-ca.crt
+ExecStart=/usr/bin/python3 -I /opt/ndr/cases_worker.py
+StateDirectory=ndr-cases
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

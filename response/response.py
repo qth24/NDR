@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from email.message import EmailMessage
 
 # --------------------------------------------------------------------------- config
@@ -45,6 +46,9 @@ BLOCK_TTL_SECONDS = int(os.environ.get("NDR_TTL_SECONDS", "600"))  # block durat
 MAX_CONCURRENT_BLOCKS = 5           # never more IPs than this in EACH alias
 ALERT_LOOKBACK_SECONDS = 900        # how far back to look for unprocessed alerts
 PROCESSED_KEEP_SECONDS = 86400      # forget processed alert ids after this
+RETRY_WINDOW_SECONDS = 900          # do not initiate containment for stale alerts
+CASES_ENABLED = os.environ.get("NDR_CASES_ENABLED") == "1"
+CASES_ACK_FILE = os.environ.get("NDR_CASES_ACK_FILE", "/var/lib/ndr-cases/ack.json")
 APPLY_VERIFY_SECONDS = 15           # wait this long for pf to load the alias after apply
 LIVE_CHECK_SECONDS = 30             # compare live pf table with wanted blocks this often
 
@@ -242,6 +246,15 @@ def iso(ts):
     return dt.datetime.fromtimestamp(ts, dt.timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def write_json(path, data):
+    tmp = str(path) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 class State:
     """Blocks per alias + processed alert ids, persisted as JSON (version 2).
 
@@ -252,6 +265,10 @@ class State:
         self.path = path
         self.by_alias = {a: {} for a in ALIASES}   # alias -> ip -> {"expires", "since", "rule", ...}
         self.processed = {}                         # alert_id -> ts
+        self.pending = {}                           # alert_id -> persisted retry and block intent
+        self.events = []
+        self.sequence = 0
+        self.stream = uuid.uuid4().hex
         self.fresh = not os.path.exists(path)
         self.migrated = False
         self.load()
@@ -273,12 +290,27 @@ class State:
         self.migrated = d.get("version") != 2
         self.by_alias = migrate_state(d)
         self.processed = d.get("processed", {})
+        self.pending = d.get("pending", {})
+        self.events = d.get("events", [])
+        self.sequence = d.get("sequence", 0)
+        self.stream = d.get("stream", self.stream)
 
     def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"version": 2, "blocks": self.by_alias, "processed": self.processed}, f, indent=1)
-        os.replace(tmp, self.path)
+        write_json(self.path, {"version": 2, "blocks": self.by_alias, "processed": self.processed,
+                              "pending": self.pending, "events": self.events,
+                              "stream": self.stream, "sequence": self.sequence})
+
+    def acknowledge_events(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                ack = json.load(f)
+            if ack["stream"] != self.stream or not 0 <= ack["sequence"] <= self.sequence:
+                return
+            self.events = [e for e in self.events if e["sequence"] > ack["sequence"]]
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log.warning("cannot read case delivery checkpoint: %s", type(e).__name__)
 
     def prune(self):
         cut = now() - PROCESSED_KEEP_SECONDS
@@ -388,20 +420,25 @@ class PfSense:
             return any(str(s.get(f) or "").split(":")[0] == ip for f in ("source", "destination"))
 
         killed = 0
+        complete = True
         for field in ("source", "destination"):
             for q in ({f"{field}__startswith": f"{ip}:"}, {field: ip}):
                 found = self._api("GET", "/api/v2/firewall/states?"
                                   + urllib.parse.urlencode(dict(q, limit=0)))["data"] or []
                 if any(not involves(s) for s in found):
                     log.error("kill_states: filter %s returned unrelated states -> skipped (nothing deleted)", q)
+                    complete = False
                     continue
                 if not found:
                     continue
                 gone = self._api("DELETE", "/api/v2/firewall/states", q)["data"] or []
                 if any(not involves(s) for s in gone):
                     log.error("kill_states: DELETE %s also hit unrelated states: %s", q, gone)
+                    complete = False
                 killed += len(gone)
         log.info("killed %d pf state(s) of %s", killed, ip)
+        if not complete:
+            raise RuntimeError("Firewall state cleanup could not be fully verified")
         return killed
 
     def add(self, ip, note):
@@ -409,6 +446,8 @@ class PfSense:
             log.info("[dry-run] would add %s to %s", ip, self.name)
             return True
         addr, det = self._current()
+        if ip in addr and ip in self.live():
+            return True
         if ip not in addr:
             addr.append(ip)
             det.append(f"{DETAIL_PREFIX} {note}"[:200])
@@ -424,6 +463,8 @@ class PfSense:
             log.info("[dry-run] would remove %s from %s", ip, self.name)
             return True
         addr, det = self._current()
+        if ip not in addr and ip not in self.live():
+            return True
         if ip in addr:
             i = addr.index(ip)
             addr.pop(i)
@@ -451,16 +492,30 @@ class Alerts:
             return json.load(r)
 
     def fetch(self, since_ts):
+        # The existing response_reader can search the alias, but PIT searches
+        # resolve to restricted backing indices and return 403 with that role.
         q = {
             "size": 200,
-            "sort": [{"@timestamp": "asc"}],
+            "sort": [{"@timestamp": "asc"}, {"kibana.alert.uuid": "asc"}],
             "query": {"bool": {"filter": [
                 {"terms": {"kibana.alert.rule.tags": [TAG_BLOCK, TAG_BLOCK_DST, TAG_ALERT_ONLY]}},
-                {"range": {"@timestamp": {"gte": int(since_ts * 1000), "format": "epoch_millis"}}},
+                {"range": {"@timestamp": {"gte": int(since_ts * 1000), "lte": int(now() * 1000),
+                                          "format": "epoch_millis"}}},
             ]}},
         }
-        hits = self._req("POST", f"{ALERTS_INDEX}/_search", q)["hits"]["hits"]
-        return [(h["_id"], h["_source"]) for h in hits]
+        while True:
+            page = self._req("POST", f"{ALERTS_INDEX}/_search?allow_partial_search_results=false", q)
+            if page.get("timed_out"):
+                raise RuntimeError("Elastic alert search timed out")
+            hits = page["hits"]["hits"]
+            for hit in hits:
+                yield hit["_id"], {**hit["_source"], "_ndr_alert_index": hit["_index"]}
+            if len(hits) < q["size"]:
+                break
+            cursor = hits[-1]["sort"]
+            if cursor == q.get("search_after"):
+                raise RuntimeError("Elastic alert search cursor did not advance")
+            q["search_after"] = cursor
 
     def original_events(self, alert):
         """Source documents of an alert (kibana.alert.ancestors -> {index, id})."""
@@ -470,8 +525,10 @@ class Alerts:
             if isinstance(a, dict) and a.get("id") and a.get("index") and a.get("type", "event") == "event":
                 try:
                     out.append(self._req("GET", f"{urllib.parse.quote(a['index'])}/_doc/{urllib.parse.quote(a['id'])}")["_source"])
-                except Exception as e:  # noqa: BLE001
-                    log.warning("cannot read original event %s/%s: %s", a["index"], a["id"], e)
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
+                    log.warning("original alert event no longer available: %s/%s", a["index"], a["id"])
         return out
 
 
@@ -515,13 +572,29 @@ class Responder:
     def __init__(self, secrets, dry_run):
         self.dry_run = dry_run
         # dry-run keeps its own state so simulated blocks are never replayed for real
-        self.state = State(STATE_FILE.replace(".json", "-dryrun.json") if dry_run else STATE_FILE)
+        self.state = State(f"{os.path.splitext(STATE_FILE)[0]}-dryrun.json" if dry_run else STATE_FILE)
         self.pf = PfSense(secrets, dry_run, ALIAS_NAME)
         self.pf_dst = PfSense(secrets, dry_run, ALIAS_DST)
         self.alerts = Alerts(secrets)
         self.mail = Mailer(secrets)
-        self.started = now()
         self.last_live_check = 0.0
+
+    def _event(self, context, status, **details):
+        event = {**context, "status": status, "timestamp": now(), "dry_run": self.dry_run, **details}
+        if CASES_ENABLED and not self.dry_run:
+            self.state.sequence += 1
+            event["sequence"] = self.state.sequence
+            self.state.events.append(event)
+        log.info("response_event %s", json.dumps(event, ensure_ascii=True))
+
+    def _release(self, alias, ip, block, reason):
+        del self.state.by_alias[alias][ip]
+        for context in block.get("alerts", {}).values():
+            self._event(context, "released", reason=reason)
+        self.state.save()
+        self.mail.send(f"[NDR] {ip} unblocked ({alias})",
+                       f"IP {ip} was removed from {alias} at {iso(now())}: {reason}.\n"
+                       f"Rule: {block.get('rule')}\nBlocked since: {iso(block['since'])}\n")
 
     def _clients(self):
         """(alias, client, blocks-dict) for every alias this instance manages."""
@@ -538,7 +611,9 @@ class Responder:
             except Exception as e:
                 log.error("reconcile: cannot read alias %s: %s", alias, e)
                 continue
-            for ip in sorted(real - set(blocks)):
+            reserved = {p["intent"]["ip"] for p in self.state.pending.values()
+                        if p.get("intent", {}).get("alias") == alias}
+            for ip in sorted(real - set(blocks) - reserved):
                 log.warning("reconcile: orphan %s in %s (not in state) -> removing", ip, alias)
                 pf.remove(ip)
             for ip, b in list(blocks.items()):
@@ -556,124 +631,169 @@ class Responder:
             return
         self.last_live_check = now()
         for alias, pf, blocks in self._clients():
-            want = {ip for ip, b in blocks.items() if b["expires"] > now()}
             live, cfg = pf.live(), set(pf.addresses())
-            # Manual unblock by an operator = IP removed from the alias config
-            # (Firewall > Aliases, or ndr-blocked-ips.py remove). Respect it: forget the
-            # block instead of re-adding it. (A pf-only drift keeps the IP in the alias.)
-            for ip in sorted(want - cfg):
-                b = blocks.pop(ip)
-                want.discard(ip)
-                log.warning("manual unblock detected: %s removed from alias %s by operator -> dropped from state",
-                            ip, alias)
-                self.mail.send(f"[NDR] {ip} unblocked manually",
-                               f"IP {ip} was removed from {alias} by an operator at {iso(now())}.\n"
-                               f"Rule: {b.get('rule')}\nBlocked since: {iso(b['since'])}\n")
-            self.state.save()
-            # Target = the alias config (what the operator sees; it contains all our blocks).
-            if live == cfg:
-                continue
-            log.warning("enforcement drift on %s: alias=%s live=%s -> resync pf to the alias",
-                        alias, sorted(cfg), sorted(live))
-            addr, det = pf._current()
-            pf.sync(addr, det, force=True)   # plain apply is a no-op when only pf drifted
+            if live != cfg:
+                log.warning("enforcement drift on %s: alias=%s live=%s -> resync pf to the alias",
+                            alias, sorted(cfg), sorted(live))
+                addr, det = pf._current()
+                pf.sync(addr, det, force=True)
+                live, cfg = pf.live(), set(pf.addresses())
+            # An operator's removal is confirmed only after the live table agrees.
+            for ip in sorted(set(blocks) - cfg - live):
+                self._release(alias, ip, blocks[ip], "manual unblock")
 
     def expire(self):
         for alias, pf, blocks in self._clients():
             for ip, b in list(blocks.items()):
                 if b["expires"] <= now():
-                    ok = pf.remove(ip)
-                    log.info("unblock %s from %s (TTL expired) ok=%s", ip, alias, ok)
-                    if ok:
-                        del blocks[ip]
-                        self.state.save()
-                        extra = f"Infected host: {b.get('infected')}\n" if b.get("infected") else ""
-                        self.mail.send(f"[NDR] Unblocked {ip} ({alias})",
-                                       f"IP {ip} was removed from {alias} at {iso(now())} (TTL expired).\n"
-                                       f"Rule: {b.get('rule')}\nBlocked since: {iso(b['since'])}\n{extra}")
+                    try:
+                        if pf.remove(ip):
+                            self._release(alias, ip, b, "TTL expired")
+                        else:
+                            log.warning("removal of %s from %s still unverified", ip, alias)
+                    except (RuntimeError, OSError, ValueError) as e:
+                        log.warning("removal of %s from %s failed: %s", ip, alias, type(e).__name__)
 
-    def handle(self, alert_id, a):
-        tags = _get(a, "kibana.alert.rule.tags") or []
-        if TAG_BLOCK_DST in tags:
-            return self.handle_dst(alert_id, a)
-        rule = _get(a, "kibana.alert.rule.name") or "?"
-        ip = extract_source_ip(a)
-        ts = _get(a, "@timestamp")
-        action, reason = decide(ip, tags, self.state.blocks.keys())
-        log.info("alert %s rule=%r src=%s tags=%s -> %s (%s)", alert_id, rule, ip, tags, action, reason)
-        exp = now() + BLOCK_TTL_SECONDS
-        if action == "block":
-            ok = self.pf.add(ip, f"{rule} {iso(now())}")
-            if ok:
-                self.state.blocks[ip] = {"expires": exp, "since": now(), "rule": rule}
-                log.info("%s %s until %s", "[dry-run] would block" if self.dry_run else "BLOCKED", ip, iso(exp))
-                result = f"BLOCKED for {BLOCK_TTL_SECONDS} s (until {iso(exp)})"
-                self._kill_states(self.pf, ip)
-            else:
-                result = "block FAILED (see log)"
-        elif action == "extend":
-            self.state.blocks[ip]["expires"] = exp
-            result = f"already blocked, TTL extended until {iso(exp)}"
-        else:
-            result = f"NOT blocked: {reason}"
+    def _context(self, alert_id, alert):
+        tags = _get(alert, "kibana.alert.rule.tags") or []
+        if isinstance(tags, str):
+            tags = [tags]
+        alias = ALIAS_DST if TAG_BLOCK_DST in tags else ALIAS_NAME if TAG_BLOCK in tags else None
+        return {
+            "alert_id": alert_id, "alert_index": alert.get("_ndr_alert_index"),
+            "alert_timestamp": _first(_get(alert, "@timestamp")),
+            "rule": _first(_get(alert, "kibana.alert.rule.name")) or "Unknown NDR rule",
+            "rule_id": _first(_get(alert, "kibana.alert.rule.uuid") or _get(alert, "kibana.alert.rule.rule_id")),
+            "severity": _first(_get(alert, "kibana.alert.severity")),
+            "tags": tags, "source_ip": extract_source_ip(alert),
+            "destination_ip": extract_destination_ip(alert),
+            "alias": alias, "direction": {ALIAS_DST: "destination", ALIAS_NAME: "source"}.get(alias),
+        }
+
+    def _finish(self, context, status, **details):
+        alert_id = context["alert_id"]
+        self._event(context, status, **details)
+        self.state.pending.pop(alert_id, None)
+        self.state.processed[alert_id] = now()
         self.state.save()
-        self.mail.send(f"[NDR] {rule}: {ip} - {'blocked' if action != 'alert_only' else 'not blocked'}",
-                       f"Attack:  {rule}\nSource:  {ip}\nAlert time: {ts}\nAction:  {result}\n"
-                       f"Reason:  {reason}\nTTL:     {BLOCK_TTL_SECONDS} s\nAlert id: {alert_id}\n"
-                       f"{'(dry-run, no API call)' if self.dry_run else ''}\n")
 
-    def handle_dst(self, alert_id, a):
-        """ndr-auto-block-dst: block the C2/exfil server, report the infected host."""
-        rule = _get(a, "kibana.alert.rule.name") or "?"
-        tags = _get(a, "kibana.alert.rule.tags") or []
-        ts = _get(a, "@timestamp")
-        infected = extract_source_ip(a)
-        dst = extract_destination_ip(a)
-        if not dst and hasattr(self, "alerts"):
-            # alert without destination.ip: look it up in the original event(s)
-            for ev in self.alerts.original_events(a):
-                dst = extract_destination_ip(ev)
-                infected = infected or extract_source_ip(ev)
-                if dst:
-                    log.info("alert %s: destination %s taken from original event", alert_id, dst)
+    def _enqueue(self, alert_id, alert, deadline):
+        pending = {"alert": alert, "deadline": deadline, "attempts": 0, "next_attempt": 0}
+        self.state.pending[alert_id] = pending
+        return pending
+
+    def handle(self, alert_id, alert):
+        if alert_id in self.state.processed:
+            return
+        pending = self.state.pending.get(alert_id)
+        if pending is None:
+            pending = self._enqueue(alert_id, alert, now() + RETRY_WINDOW_SECONDS)
+            self.state.save()
+
+        context = self._context(alert_id, alert)
+        alias = context["alias"]
+        if alias is None:
+            self._finish(context, "alert_only", reason="rule only generates an alert")
+            self.mail.send(f"[NDR] {context['rule']}: {context['source_ip']} - not blocked",
+                           f"Alert id: {alert_id}")
+            return
+
+        is_destination = alias == ALIAS_DST
+        pf = self.pf_dst if is_destination else self.pf
+        blocks = self.state.by_alias[alias]
+        intent = pending.get("intent")
+        if intent:
+            context = intent["context"]
+        elif is_destination and not context["destination_ip"] and hasattr(self, "alerts"):
+            for event in self.alerts.original_events(alert):
+                context["source_ip"] = context["source_ip"] or extract_source_ip(event)
+                context["destination_ip"] = extract_destination_ip(event)
+                if context["destination_ip"]:
                     break
-        blocks = self.state.by_alias[ALIAS_DST]
-        action, reason = decide_dst(dst, tags, blocks.keys())
-        log.info("alert %s rule=%r infected=%s dst=%s tags=%s -> %s (%s)",
-                 alert_id, rule, infected, dst, tags, action, reason)
-        exp = now() + BLOCK_TTL_SECONDS
-        if action == "block":
-            ok = self.pf_dst.add(dst, f"{rule} infected={infected} {iso(now())}")
-            if ok:
-                blocks[dst] = {"expires": exp, "since": now(), "rule": rule, "infected": infected}
-                log.info("%s destination %s in %s until %s (infected host %s)",
-                         "[dry-run] would block" if self.dry_run else "BLOCKED", dst, ALIAS_DST, iso(exp), infected)
-                result = f"destination BLOCKED in {ALIAS_DST} for {BLOCK_TTL_SECONDS} s (until {iso(exp)})"
-                self._kill_states(self.pf_dst, dst)
-            else:
-                result = "block FAILED (see log)"
-        elif action == "extend":
-            blocks[dst]["expires"] = exp
-            result = f"destination already blocked, TTL extended until {iso(exp)}"
-        else:
-            result = f"NOT blocked: {reason}"
-        self.state.save()
-        verdict = "blocked" if action != "alert_only" else "not blocked"
-        self.mail.send(f"[NDR] {rule}: destination {dst} {verdict} - infected host {infected}",
-                       f"Attack:        {rule}\n"
-                       f"Infected host: {infected}  (source.ip)\n"
-                       f"Destination:   {dst}  (C2 / exfil server, destination.ip)\n"
-                       f"Alert time:    {ts}\nAction:        {result}\nReason:        {reason}\n"
-                       f"TTL:           {BLOCK_TTL_SECONDS} s\nAlert id:      {alert_id}\n\n"
-                       f"ACTION REQUIRED: investigate the infected host {infected} and isolate it manually\n"
-                       f"if confirmed (it is NOT isolated automatically).\n"
-                       f"{'(dry-run, no API call)' if self.dry_run else ''}\n")
+        ip = context["destination_ip" if is_destination else "source_ip"]
+        action, reason = (decide_dst if is_destination else decide)(ip, context["tags"], blocks)
+        if action == "alert_only":
+            if intent and not pf.remove(intent["ip"]):
+                raise RuntimeError("Unverified block could not be cleared")
+            self._finish(context, "alert_only", reason=reason)
+            self.mail.send(f"[NDR] {context['rule']}: {ip} - not blocked",
+                           f"Alert id: {alert_id}\nReason: {reason}")
+            return
+
+        reserved = {other["intent"]["ip"] for key, other in self.state.pending.items()
+                    if key != alert_id and other.get("intent", {}).get("alias") == alias}
+        if ip in reserved:
+            raise RuntimeError("Another alert has a pending operation for this IP")
+        if action == "block" and len(set(blocks) | reserved) >= MAX_CONCURRENT_BLOCKS:
+            if intent:
+                raise RuntimeError("Pending firewall operation is waiting for a block slot")
+            self._finish(context, "alert_only", reason="all block slots are occupied or reserved")
+            return
+
+        if not intent:
+            started = now()
+            intent = pending["intent"] = {"alias": alias, "ip": ip, "context": context,
+                                          "expires": started + BLOCK_TTL_SECONDS, "since": started}
+            self.state.save()  # Persist the target and fixed TTL before a firewall write.
+        already_live = action == "extend" and (self.dry_run or (ip in pf.addresses() and ip in pf.live()))
+        if not already_live and not pf.add(ip, f"{context['rule']} {iso(intent['since'])}"):
+            raise RuntimeError("Firewall block could not be verified")
+        verified_at = None if self.dry_run else now()
+
+        block = blocks.setdefault(ip, {"since": intent["since"], "expires": intent["expires"]})
+        block.update(rule=context["rule"], expires=max(block["expires"], intent["expires"]))
+        if is_destination:
+            block["infected"] = context["source_ip"]
+        if CASES_ENABLED and not self.dry_run:
+            block.setdefault("alerts", {})[alert_id] = context
+        killed = self._kill_states(pf, ip) if action == "block" else None
+        self._finish(context, "simulated" if self.dry_run else "blocked",
+                     decision=action, reason=reason, expires_at=iso(block["expires"]),
+                     verified_at=verified_at,
+                     pf_states_killed=killed,
+                     pf_state_cleanup="not_attempted" if action == "extend" or self.dry_run
+                     else "failed" if killed is None else "completed")
+        suffix = f" (infected host {context['source_ip']})" if is_destination else ""
+        verdict = "would block" if self.dry_run else "blocked"
+        self.mail.send(f"[NDR] {context['rule']}: {ip} {verdict}{suffix}",
+                       f"Alert id: {alert_id}\nAlias: {alias}\nExpires: {iso(block['expires'])}")
 
     def _kill_states(self, pf, ip):
         try:
-            pf.kill_states(ip)
-        except Exception as e:  # blocking already succeeded; never fail because of this
-            log.error("kill_states %s failed: %s: %s", ip, type(e).__name__, e)
+            return pf.kill_states(ip)
+        except Exception as e:  # Alias enforcement and cleanup have separate outcomes.
+            log.error("kill_states %s failed: %s", ip, type(e).__name__)
+            return None
+
+    def _attempt(self, alert_id, alert):
+        pending = self.state.pending.get(alert_id)
+        if pending and pending["next_attempt"] > now():
+            return
+        try:
+            intent = pending.get("intent") if pending else None
+            if pending and (now() >= pending["deadline"] or (intent and now() >= intent["expires"])):
+                context = intent["context"] if intent else self._context(alert_id, alert)
+                if intent:
+                    pf = self.pf_dst if intent["alias"] == ALIAS_DST else self.pf
+                    # A failed extension may refer to a block owned by another alert.
+                    if intent["ip"] not in self.state.by_alias[intent["alias"]] and not pf.remove(intent["ip"]):
+                        raise RuntimeError("Expired intent still present in the firewall")
+                self._finish(context, "failed", reason="retry window or containment TTL expired")
+            else:
+                self.handle(alert_id, alert)
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as e:
+            pending = self.state.pending.get(alert_id)
+            if pending is None:
+                raise
+            pending["attempts"] += 1
+            retry_in = min(60, 5 * 2 ** min(pending["attempts"] - 1, 4))
+            pending["next_attempt"] = now() + retry_in
+            log.warning("alert %s attempt %d failed: %s; retry in %ds",
+                        alert_id, pending["attempts"], type(e).__name__, retry_in)
+            if pending["attempts"] == 1:
+                context = pending.get("intent", {}).get("context") or self._context(alert_id, alert)
+                self._event(context, "retrying", reason=type(e).__name__)
+            self.state.save()
 
     def baseline(self):
         """First start (no state file): mark existing alerts as processed, act only on new ones."""
@@ -685,15 +805,26 @@ class Responder:
         log.info("first start: %d existing alerts marked as processed (no action)", n)
 
     def poll(self):
-        since = max(now() - ALERT_LOOKBACK_SECONDS, 0)
-        for alert_id, a in self.alerts.fetch(since):
-            if alert_id in self.state.processed:
-                continue
-            try:
-                self.handle(alert_id, a)
-            finally:
-                self.state.processed[alert_id] = now()
-                self.state.save()
+        started = now()
+        initial_count = len(self.state.pending)
+        try:
+            for alert_id, alert in self.alerts.fetch(max(started - ALERT_LOOKBACK_SECONDS, 0)):
+                if alert_id not in self.state.processed and alert_id not in self.state.pending:
+                    self._enqueue(alert_id, alert, started + RETRY_WINDOW_SECONDS)
+        except (OSError, RuntimeError, ValueError) as e:
+            log.warning("alert search failed: %s", type(e).__name__)
+        if len(self.state.pending) != initial_count:
+            self.state.save()
+
+        # Give expiry and enforcement a turn even during a burst of failed firewall calls.
+        stop_at = time.monotonic() + POLL_SECONDS
+        ready = sorted(self.state.pending.items(), key=lambda item: item[1]["next_attempt"])
+        for alert_id, pending in ready:
+            if pending["next_attempt"] > now():
+                break
+            self._attempt(alert_id, pending["alert"])
+            if time.monotonic() >= stop_at:
+                break
 
     def run(self, once=False):
         log.info("ndr-response starting (dry_run=%s, ttl=%ss, max=%s per alias, aliases=%s, poll=%ss)",
@@ -702,17 +833,22 @@ class Responder:
             log.info("state file migrated to version 2 (blocks per alias)")
         if self.state.fresh:
             self.baseline()
-        self.reconcile()
+        try:
+            self.reconcile()
+        except (RuntimeError, OSError, ValueError) as e:
+            log.warning("initial firewall reconciliation incomplete: %s", type(e).__name__)
         stop = {"v": False}
         signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__("v", True))
         while not stop["v"]:
-            try:
-                self.expire()
-                self.poll()
-                self.check_enforced()
-                self.state.prune()
-            except Exception as e:
-                log.error("loop error: %s: %s", type(e).__name__, e)
+            for operation in (self.expire, self.poll, self.check_enforced):
+                try:
+                    operation()
+                except Exception as e:
+                    log.error("%s failed: %s: %s", operation.__name__, type(e).__name__, e)
+            self.state.prune()
+            if CASES_ENABLED and not self.dry_run:
+                self.state.acknowledge_events(CASES_ACK_FILE)
+            self.state.save()
             if once:
                 break
             time.sleep(POLL_SECONDS)
