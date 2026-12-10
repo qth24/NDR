@@ -43,6 +43,120 @@
     "interface": [
       "lan"
     ],
+    "ipprotocol": "inet46",
+    "protocol": "tcp",
+    "icmptype": null,
+    "source": "any",
+    "source_port": null,
+    "destination": "(self)",
+    "destination_port": "22",
+    "descr": "NDR block LAN firewall admin TCP 22",
+    "disabled": false,
+    "log": false,
+    "dscp": null,
+    "tag": null,
+    "statetype": "keep state",
+    "tcp_flags_any": false,
+    "tcp_flags_out_of": null,
+    "tcp_flags_set": null,
+    "gateway": null,
+    "sched": null,
+    "dnpipe": null,
+    "pdnpipe": null,
+    "defaultqueue": null,
+    "ackqueue": null,
+    "floating": false,
+    "quick": null,
+    "direction": null,
+    "tracker": 1796668166,
+    "associated_rule_id": null,
+    "created_time": 1796668726,
+    "created_by": null,
+    "updated_time": 1796668726,
+    "updated_by": null
+  },
+  {
+    "id": 2,
+    "type": "block",
+    "interface": [
+      "lan"
+    ],
+    "ipprotocol": "inet46",
+    "protocol": "tcp",
+    "icmptype": null,
+    "source": "any",
+    "source_port": null,
+    "destination": "(self)",
+    "destination_port": "80",
+    "descr": "NDR block LAN firewall admin TCP 80",
+    "disabled": false,
+    "log": false,
+    "dscp": null,
+    "tag": null,
+    "statetype": "keep state",
+    "tcp_flags_any": false,
+    "tcp_flags_out_of": null,
+    "tcp_flags_set": null,
+    "gateway": null,
+    "sched": null,
+    "dnpipe": null,
+    "pdnpipe": null,
+    "defaultqueue": null,
+    "ackqueue": null,
+    "floating": false,
+    "quick": null,
+    "direction": null,
+    "tracker": 1796668167,
+    "associated_rule_id": null,
+    "created_time": 1796668726,
+    "created_by": null,
+    "updated_time": 1796668726,
+    "updated_by": null
+  },
+  {
+    "id": 3,
+    "type": "block",
+    "interface": [
+      "lan"
+    ],
+    "ipprotocol": "inet46",
+    "protocol": "tcp",
+    "icmptype": null,
+    "source": "any",
+    "source_port": null,
+    "destination": "(self)",
+    "destination_port": "443",
+    "descr": "NDR block LAN firewall admin TCP 443",
+    "disabled": false,
+    "log": false,
+    "dscp": null,
+    "tag": null,
+    "statetype": "keep state",
+    "tcp_flags_any": false,
+    "tcp_flags_out_of": null,
+    "tcp_flags_set": null,
+    "gateway": null,
+    "sched": null,
+    "dnpipe": null,
+    "pdnpipe": null,
+    "defaultqueue": null,
+    "ackqueue": null,
+    "floating": false,
+    "quick": null,
+    "direction": null,
+    "tracker": 1796668168,
+    "associated_rule_id": null,
+    "created_time": 1796668726,
+    "created_by": null,
+    "updated_time": 1796668726,
+    "updated_by": null
+  },
+  {
+    "id": 4,
+    "type": "block",
+    "interface": [
+      "lan"
+    ],
     "ipprotocol": "inet",
     "protocol": null,
     "icmptype": null,
@@ -76,7 +190,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 2,
+    "id": 5,
     "type": "block",
     "interface": [
       "lan"
@@ -114,7 +228,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 3,
+    "id": 6,
     "type": "block",
     "interface": [
       "lan"
@@ -152,7 +266,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 4,
+    "id": 7,
     "type": "pass",
     "interface": [
       "lan"
@@ -190,7 +304,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 5,
+    "id": 8,
     "type": "pass",
     "interface": [
       "lan"
@@ -228,7 +342,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 6,
+    "id": 9,
     "type": "pass",
     "interface": [
       "opt1"
@@ -266,7 +380,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 7,
+    "id": 10,
     "type": "pass",
     "interface": [
       "wan"
@@ -304,7 +418,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 8,
+    "id": 11,
     "type": "pass",
     "interface": [
       "wan"
@@ -334,7 +448,7 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "tracker": 1795076992,
+    "tracker": 1795204090,
     "associated_rule_id": "nat_6afeb38081d510.73813238",
     "created_time": 1795076992,
     "created_by": "admin@192.168.230.131 (API)",
@@ -342,7 +456,7 @@
     "updated_by": "admin@192.168.230.131 (API)"
   },
   {
-    "id": 9,
+    "id": 12,
     "type": "pass",
     "interface": [
       "wan"
@@ -372,7 +486,7 @@
     "floating": false,
     "quick": null,
     "direction": null,
-    "tracker": 1795076992,
+    "tracker": 1795204092,
     "associated_rule_id": "nat_6afeb380b74b42.75349260",
     "created_time": 1795076992,
     "created_by": "admin@192.168.230.131 (API)",

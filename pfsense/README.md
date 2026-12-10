@@ -14,6 +14,7 @@ WAN does **not** block RFC1918 sources, so the Kali WAN machine in 192.168.85.0/
 |---|---|---|---|---|
 | WAN | block | `blocked_ips` → any | ✓ | Automated response |
 | WAN | pass | any → 192.168.217.129 TCP 22 / 21 / 80 | | Created by the port forwards |
+| LAN | block | any → firewall itself TCP 22 / 80 / 443 (IPv4 and IPv6) | | Restricts pfSense administration to MGMT |
 | LAN | block | `blocked_ips` → any | ✓ | Automated response |
 | LAN | block | any → `blocked_dst_ips` | ✓ | Automated response, egress to C2 / exfil servers (phase 6, `NDR block blocked_dst_ips (LAN egress)`) |
 | LAN | block | LAN net → MGMT net | ✓ | Victims cannot reach management |
@@ -25,6 +26,7 @@ WAN does **not** block RFC1918 sources, so the Kali WAN machine in 192.168.85.0/
 - **State kill:** after an IP is added, pf states involving it are killed via `DELETE /api/v2/firewall/states` with a filter (`source__startswith=<ip>:` etc.). States are if-bound; without this an open UDP flow (e.g. DNS tunnel on one socket) keeps passing.
 - **Port forwards (WAN address → Ubuntu victim):** TCP 22, 21, 80 → 192.168.217.129.
 - **Outbound NAT:** automatic (LAN and MGMT to WAN).
+- **Administration:** The automatic LAN anti-lockout rule is disabled. The MGMT allow rule permits administrative access through VMnet3.
 
 > pfSense only sees traffic that crosses it. LAN ↔ LAN attacks (e.g. SMB lateral movement) cannot be blocked here.
 

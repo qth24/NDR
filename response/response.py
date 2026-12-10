@@ -664,6 +664,7 @@ class Responder:
             "alert_timestamp": _first(_get(alert, "@timestamp")),
             "rule": _first(_get(alert, "kibana.alert.rule.name")) or "Unknown NDR rule",
             "rule_id": _first(_get(alert, "kibana.alert.rule.uuid") or _get(alert, "kibana.alert.rule.rule_id")),
+            "policy_rule_id": _first(_get(alert, "kibana.alert.rule.rule_id")),
             "severity": _first(_get(alert, "kibana.alert.severity")),
             "tags": tags, "source_ip": extract_source_ip(alert),
             "destination_ip": extract_destination_ip(alert),
